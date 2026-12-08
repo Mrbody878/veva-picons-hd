@@ -1,46 +1,61 @@
 #!/usr/bin/env python3
 """
-VEVA 4K V96+ Automated HD `s/` Picon Sync Engine (`sync_hd_picons_auto.py`)
+VEVA 4K V96+ Automated HD `s/` Picon 7-Layer Super-Aggregator (`sync_hd_picons_auto.py`)
 Works identically BOTH locally on Windows (`sync_hd_picons.bat`) AND in the cloud
 via GitHub Actions (`.github/workflows/auto_sync_picons.yml`)!
 
-3-Layer Non-Destructive Live Sync (Strict `s/`-ONLY, 148x126 True-Alpha VPI1 <= 14 KB):
-  - Base    : Keeps all existing `s/*.vpi` (Logo_20240613 foundation, 0 lost logos!)
-  - Layer 1 : ChocholousekPicons (`picon.cz`) — ALL 46+ orbital satellites
-              (7.0W Nilesat, 8.0W, 26.0E Badr, 13.0E Hotbird, 19.2E Astra, 4.0W, 42.0E, ...)
-  - Layer 2 : Official `picons/picons` GitHub Releases latest (`srp-full 220x132 light.on.transparent`)
-  - Layer 3 : Personal `custom_srp/` PNG overrides (highest priority — always wins!)
+7-Layer Non-Destructive Live Sync (Strict `s/`-ONLY, 148x126 True-Alpha VPI1 <= 14 KB):
+  - Base    : Keeps all existing `s/*.vpi` (Logo_20240613 foundation — NEVER deleted!)
+  - Layer 1 : `tar1971/picon-nilesat` — Dedicated MENA / Nilesat 7.0W packs (.zip + .tar.gz)
+  - Layer 2 : `dreamboxone/online-picons` — 40 orbital satellites (.tar.gz via GitHub API)
+  - Layer 3 : `jungla-team/Picon-enigma2-Movistar` — Astra 19.2E Movistar+ transparent (.zip)
+  - Layer 4 : `ChocholousekPicons` (`picon.cz`) — 46+ orbital satellites 220x132 transparent (.7z)
+  - Layer 5 : `picons/picons` Official Latest GitHub Release (`srp-full 220x132 light.on.transparent`)
+  - Layer 6 : `OwnerPlugins/logos` Smart Gap-Filler (`src_mapping.txt` — fills MISSING keys ONLY!)
+  - Layer 7 : Personal `custom_srp/` PNG overrides (highest priority — ALWAYS wins!)
 """
 import os
 import re
 import sys
 import json
-import lzma
 import time
 import struct
 import shutil
 import hashlib
 import tarfile
+import zipfile
 import tempfile
 import argparse
 import subprocess
+import urllib.parse
 import urllib.request
+from io import BytesIO
 from datetime import datetime, timezone
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from PIL import Image
 
-# VEVA 4K V96 HD VPI1 Specifications (strictly matching firmware V96..V98!)
+# VEVA 4K V96+ HD VPI1 Specifications (strictly matching firmware V96..V98!)
 HD_W             = 148
 HD_H             = 126
 BG_RGB           = (0x15, 0x14, 0x18)  # Royal Obsidian InfoBar BG (#151418) for edge AA
 MAX_HD_VPI_BYTES = 14000               # Safe headroom under V96 16,304 B HTTP RX & 16 KB slot
 DEFAULT_COLORS   = 63
 
-PICONS_RELEASES_API = "https://api.github.com/repos/picons/picons/releases/latest"
+# Upstream Source Endpoints
+TAR1971_URLS = (
+    "https://raw.githubusercontent.com/tar1971/picon-nilesat/main/picon.zip",
+    "https://raw.githubusercontent.com/tar1971/picon-nilesat/main/picon1.tar.gz",
+    "https://raw.githubusercontent.com/tar1971/picon-nilesat/main/picon2.tar.gz",
+)
+DREAMBOXONE_CONTENTS_API  = "https://api.github.com/repos/dreamboxone/online-picons/contents/picons"
+JUNGLA_RELEASES_API       = "https://api.github.com/repos/jungla-team/Picon-enigma2-Movistar/releases/latest"
 CHOCHO_PERMALINK_PRIMARY  = "https://picon.cz/download/7337/"
 CHOCHO_PERMALINK_FALLBACK = "https://raw.githubusercontent.com/s3n0/e2plugins/master/ChocholousekPicons/src/id_for_permalinks(240501).log"
 CHOCHO_DL_TEMPLATE        = "https://picon.cz/download/{id}/"
 CHOCHO_UA                 = "Enigma2-Plugin/5.0.240624"
+PICONS_RELEASES_API       = "https://api.github.com/repos/picons/picons/releases/latest"
+OWNERPLUGINS_MAPPING_URL  = "https://raw.githubusercontent.com/OwnerPlugins/logos/main/src_mapping.txt"
+OWNERPLUGINS_LOGO_TMPL    = "https://raw.githubusercontent.com/OwnerPlugins/logos/main/logos/{snp}.png"
 
 
 # ==============================================================================
@@ -173,7 +188,7 @@ def encode_hd_vpi1(img: Image.Image, max_colors: int = DEFAULT_COLORS) -> bytes:
 
 
 # ==============================================================================
-# SRP FILENAME PARSER (Enigma2 10-part + Logo_20240613 3/4-part -> sid_tsid_onid)
+# SRP FILENAME PARSER & ORBITAL SATELLITE NORMALIZER
 # ==============================================================================
 def parse_any_srp_key(filename: str):
     """
@@ -213,11 +228,118 @@ def parse_any_srp_key(filename: str):
     return f"{sid:x}_{tsid:x}_{onid:x}"
 
 
+_SAT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([EW])", re.I)
+
+
+def normalize_sat_code(sat_text: str):
+    """Normalize orbital position string (e.g. '7w', '7.0W', '19.2e', '0.8W') -> '7.0W', '19.2E', '0.8W'."""
+    if not sat_text:
+        return None
+    m = _SAT_RE.search(sat_text)
+    if not m:
+        return None
+    try:
+        deg = float(m.group(1))
+    except ValueError:
+        return None
+    hemi = m.group(2).upper()
+    return f"{deg:.1f}{hemi}"
+
+
+def _register_png(key: str, pb: bytes, key_to_sha: dict, unique_pngs: dict,
+                  key_source=None, source_name: str = "") -> bool:
+    if not pb or not pb.startswith(b"\x89PNG"):
+        return False
+    h = hashlib.sha256(pb).hexdigest()
+    if h not in unique_pngs:
+        unique_pngs[h] = pb
+    key_to_sha[key] = h
+    if key_source is not None and source_name:
+        key_source[key] = source_name
+    return True
+
+
+def extract_zip_pngs(zip_bytes: bytes, key_to_sha: dict, unique_pngs: dict,
+                     key_source=None, source_name: str = "") -> int:
+    """Extract all SRP PNGs from an in-memory .zip archive."""
+    cnt = 0
+    with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
+        for zi in zf.infolist():
+            if zi.is_dir():
+                continue
+            key = parse_any_srp_key(zi.filename)
+            if not key:
+                continue
+            try:
+                pb = zf.read(zi)
+            except Exception:
+                continue
+            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, source_name):
+                cnt += 1
+    return cnt
+
+
+def extract_tar_pngs(tar_bytes: bytes, mode: str, key_to_sha: dict, unique_pngs: dict,
+                     key_source=None, source_name: str = ""):
+    """Extract all SRP PNGs (direct files + resolved symlinks/hardlinks) from an in-memory tar archive."""
+    target_sha = {}
+    pending_links = []
+    direct_keys = 0
+
+    with tarfile.open(fileobj=BytesIO(tar_bytes), mode=mode) as tf:
+        for m in tf.getmembers():
+            if not m.name.lower().endswith(".png"):
+                continue
+            norm_name = m.name.lstrip("./")
+            if m.isfile():
+                try:
+                    fobj = tf.extractfile(m)
+                    if fobj is None:
+                        continue
+                    pb = fobj.read()
+                except Exception:
+                    continue
+                if not pb.startswith(b"\x89PNG"):
+                    continue
+                h = hashlib.sha256(pb).hexdigest()
+                if h not in unique_pngs:
+                    unique_pngs[h] = pb
+                target_sha[norm_name] = h
+                target_sha[os.path.basename(norm_name)] = h
+                key = parse_any_srp_key(norm_name)
+                if key:
+                    key_to_sha[key] = h
+                    if key_source is not None and source_name:
+                        key_source[key] = source_name
+                    direct_keys += 1
+            elif m.issym() or m.islnk():
+                key = parse_any_srp_key(norm_name)
+                if not key:
+                    continue
+                if m.issym():
+                    base_dir = os.path.dirname(norm_name)
+                    resolved = os.path.normpath(os.path.join(base_dir, m.linkname)).replace("\\", "/").lstrip("./")
+                else:
+                    resolved = m.linkname.lstrip("./")
+                pending_links.append((key, resolved, os.path.basename(resolved)))
+
+    link_keys = 0
+    for key, resolved, bname in pending_links:
+        h = target_sha.get(resolved) or target_sha.get(bname)
+        if h:
+            key_to_sha[key] = h
+            if key_source is not None and source_name:
+                key_source[key] = source_name
+            link_keys += 1
+
+    return direct_keys, link_keys
+
+
 # ==============================================================================
 # HTTP HELPERS & 7Z EXTRACTOR
 # ==============================================================================
 def http_get(url: str, headers=None, timeout: int = 45, retries: int = 2) -> bytes:
-    hdrs = {"User-Agent": "VEVA4K-PiconSync/2.0"}
+    hdrs = {"User-Agent": "VEVA4K-PiconSync/3.0"}
     if headers:
         hdrs.update(headers)
     if "api.github.com" in url:
@@ -274,7 +396,6 @@ def extract_7z(archive_path: str, dest_dir: str, seven_z_bin=None) -> bool:
 def _encode_png_bytes_worker(task):
     sha_hex, png_bytes, max_colors = task
     try:
-        from io import BytesIO
         with Image.open(BytesIO(png_bytes)) as im:
             vpi = encode_hd_vpi1(im, max_colors=max_colors)
         return (sha_hex, vpi, None)
@@ -301,10 +422,129 @@ def batch_encode_unique_pngs(unique_pngs: dict, max_colors: int, workers: int) -
 
 
 # ==============================================================================
-# LAYER 1: CHOCHOLOUSEK (picon.cz) — ALL 46+ ORBITAL SATELLITES
+# LAYER 1: `tar1971/picon-nilesat` (DEDICATED MENA / NILESAT 7.0W PACK)
 # ==============================================================================
-def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None, max_dl_workers: int = 4):
-    print("\n[LAYER 1] Fetching ChocholousekPicons (picon.cz) orbital satellite index...")
+def collect_tar1971_nilesat(key_to_sha: dict, unique_pngs: dict, key_source=None):
+    print("\n[LAYER 1] Fetching `tar1971/picon-nilesat` (MENA / Nilesat 7.0W packs)...")
+    total = 0
+    for url in TAR1971_URLS:
+        name = os.path.basename(url)
+        try:
+            data = http_get(url, timeout=90, retries=2)
+            if name.lower().endswith(".zip") or data.startswith(b"PK\x03\x04"):
+                cnt = extract_zip_pngs(data, key_to_sha, unique_pngs, key_source, "tar1971")
+            else:
+                d_cnt, l_cnt = extract_tar_pngs(data, "r:gz", key_to_sha, unique_pngs, key_source, "tar1971")
+                cnt = d_cnt + l_cnt
+            total += cnt
+            print(f"  [OK] {name}: +{cnt:,} SRP icons ({len(data)/(1024*1024):.1f} MB)")
+        except Exception as e:
+            print(f"  [WARN] {name} skipped ({e})")
+    print(f"[LAYER 1 DONE] tar1971/picon-nilesat contributed {total:,} SRP mappings.")
+    return total
+
+
+# ==============================================================================
+# LAYER 2: `dreamboxone/online-picons` (40 ORBITAL SATELLITES .tar.gz)
+# ==============================================================================
+def collect_dreamboxone(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
+                        max_dl_workers: int = 4, key_source=None):
+    print("\n[LAYER 2] Querying `dreamboxone/online-picons` orbital satellite packs...")
+    try:
+        items = json.loads(http_get(DREAMBOXONE_CONTENTS_API, timeout=30).decode("utf-8"))
+        if not isinstance(items, list):
+            print("  [WARN] Unexpected GitHub contents response; skipping Layer 2.")
+            return 0
+    except Exception as e:
+        print(f"  [WARN] Could not query dreamboxone/online-picons ({e}); skipping Layer 2.")
+        return 0
+
+    packs = []
+    for it in items:
+        nm = it.get("name", "")
+        dl_url = it.get("download_url")
+        if not nm.lower().endswith(".tar.gz") or not dl_url:
+            continue
+        sat_norm = normalize_sat_code(nm)
+        if sat_filter and sat_norm and sat_norm not in sat_filter:
+            continue
+        if sat_filter and not sat_norm:
+            continue
+        packs.append((nm, sat_norm or nm, dl_url))
+
+    print(f"  [OK] Found {len(packs)} orbital .tar.gz packs -> downloading...")
+    total = 0
+
+    def dl_one(item):
+        nm, label, url = item
+        try:
+            data = http_get(url, timeout=90, retries=2)
+            return (nm, label, data, None)
+        except Exception as e:
+            return (nm, label, None, str(e))
+
+    with ThreadPoolExecutor(max_workers=max_dl_workers) as pool:
+        for idx, (nm, label, data, err) in enumerate(pool.map(dl_one, packs), 1):
+            if err or not data:
+                print(f"    [{idx}/{len(packs)}] {label}: skipped ({err})")
+                continue
+            try:
+                d_cnt, l_cnt = extract_tar_pngs(data, "r:gz", key_to_sha, unique_pngs, key_source, "dreamboxone")
+                cnt = d_cnt + l_cnt
+                total += cnt
+                print(f"    [{idx}/{len(packs)}] {label}: +{cnt:,} SRP icons ({len(data)/1024:.0f} KB)")
+            except Exception as e:
+                print(f"    [{idx}/{len(packs)}] {label}: tar.gz extract failed ({e})")
+
+    print(f"[LAYER 2 DONE] dreamboxone/online-picons contributed {total:,} SRP mappings.")
+    return total
+
+
+# ==============================================================================
+# LAYER 3: `jungla-team/Picon-enigma2-Movistar` (ASTRA 19.2E TRANSPARENT)
+# ==============================================================================
+def collect_jungla_movistar(key_to_sha: dict, unique_pngs: dict, key_source=None):
+    print("\n[LAYER 3] Checking `jungla-team/Picon-enigma2-Movistar` latest release...")
+    try:
+        rel = json.loads(http_get(JUNGLA_RELEASES_API, timeout=30).decode("utf-8"))
+    except Exception as e:
+        print(f"  [WARN] Could not query jungla-team release API ({e}); skipping Layer 3.")
+        return 0
+
+    asset = None
+    for a in rel.get("assets", []):
+        nm = a.get("name", "").lower()
+        if "transparente" in nm and nm.endswith(".zip"):
+            asset = a
+            break
+    if not asset:
+        for a in rel.get("assets", []):
+            nm = a.get("name", "").lower()
+            if "transparent" in nm and nm.endswith(".zip"):
+                asset = a
+                break
+    if not asset:
+        print("  [WARN] No matching transparent .zip asset found in jungla-team release.")
+        return 0
+
+    tag = rel.get("tag_name", "latest")
+    print(f"  [DL] Downloading {asset['name']} ({tag}, {asset.get('size', 0)/(1024*1024):.1f} MB)...")
+    try:
+        zip_bytes = http_get(asset["browser_download_url"], timeout=120, retries=2)
+        cnt = extract_zip_pngs(zip_bytes, key_to_sha, unique_pngs, key_source, "jungla-team")
+        print(f"[LAYER 3 DONE] jungla-team ({tag}) contributed {cnt:,} SRP mappings.")
+        return cnt
+    except Exception as e:
+        print(f"  [WARN] jungla-team download/extract failed ({e}); skipping Layer 3.")
+        return 0
+
+
+# ==============================================================================
+# LAYER 4: CHOCHOLOUSEK (picon.cz) — ALL 46+ ORBITAL SATELLITES
+# ==============================================================================
+def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
+                         max_dl_workers: int = 4, key_source=None):
+    print("\n[LAYER 4] Fetching ChocholousekPicons (picon.cz) orbital satellite index...")
     seven_z = find_7z_binary()
     has_py7zr = False
     if not seven_z:
@@ -314,7 +554,7 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None, m
         except ImportError:
             pass
     if not seven_z and not has_py7zr:
-        print("  [WARN] Neither 7z nor py7zr installed — skipping Layer 1 (install `py7zr` or 7-Zip!).")
+        print("  [WARN] Neither 7z nor py7zr installed — skipping Layer 4 (install `py7zr` or 7-Zip!).")
         return 0
 
     log_txt = None
@@ -328,7 +568,7 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None, m
             raw = http_get(CHOCHO_PERMALINK_FALLBACK, timeout=25)
             log_txt = raw.decode("utf-8", errors="replace")
         except Exception as e2:
-            print(f"  [WARN] Chocholousek index unavailable ({e2}); skipping Layer 1.")
+            print(f"  [WARN] Chocholousek index unavailable ({e2}); skipping Layer 4.")
             return 0
 
     packs = []
@@ -337,7 +577,8 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None, m
         m = pat.match(ln.strip())
         if not m:
             continue
-        pid, sat = m.group(1), m.group(2).upper()
+        pid = m.group(1)
+        sat = normalize_sat_code(m.group(2)) or m.group(2).upper()
         if sat_filter and sat not in sat_filter:
             continue
         packs.append((pid, sat))
@@ -386,32 +627,27 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None, m
                         try:
                             with open(fp, "rb") as f:
                                 pb = f.read()
-                            if not pb.startswith(b"\x89PNG"):
-                                continue
-                            h = hashlib.sha256(pb).hexdigest()
-                            if h not in unique_pngs:
-                                unique_pngs[h] = pb
-                            key_to_sha[key] = h
-                            sat_cnt += 1
-                            added_keys += 1
+                            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, "chocholousek"):
+                                sat_cnt += 1
+                                added_keys += 1
                         except OSError:
                             continue
                 shutil.rmtree(ext_d, ignore_errors=True)
                 print(f"    [{idx}/{len(packs)}] {sat}: +{sat_cnt:,} SRP icons ({len(data)/1024:.0f} KB)")
 
-    print(f"[LAYER 1 DONE] Chocholousek contributed {added_keys:,} SRP mappings.")
+    print(f"[LAYER 4 DONE] Chocholousek contributed {added_keys:,} SRP mappings.")
     return added_keys
 
 
 # ==============================================================================
-# LAYER 2: OFFICIAL `picons/picons` LATEST GITHUB RELEASE (.symlink.tar.xz)
+# LAYER 5: OFFICIAL `picons/picons` LATEST GITHUB RELEASE (.symlink.tar.xz)
 # ==============================================================================
-def collect_picons_github(key_to_sha: dict, unique_pngs: dict):
-    print("\n[LAYER 2] Checking official `picons/picons` latest GitHub release...")
+def collect_picons_github(key_to_sha: dict, unique_pngs: dict, key_source=None):
+    print("\n[LAYER 5] Checking official `picons/picons` latest GitHub release...")
     try:
         rel = json.loads(http_get(PICONS_RELEASES_API, timeout=30).decode("utf-8"))
     except Exception as e:
-        print(f"  [WARN] Could not query picons/picons releases API ({e}); skipping Layer 2.")
+        print(f"  [WARN] Could not query picons/picons releases API ({e}); skipping Layer 5.")
         return 0, None
 
     tag = rel.get("tag_name", "unknown")
@@ -437,62 +673,108 @@ def collect_picons_github(key_to_sha: dict, unique_pngs: dict):
     try:
         tar_bytes = http_get(asset["browser_download_url"], timeout=180, retries=2)
     except Exception as e:
-        print(f"  [WARN] Download failed ({e}); skipping Layer 2.")
+        print(f"  [WARN] Download failed ({e}); skipping Layer 5.")
         return 0, tag
 
-    from io import BytesIO
-    target_sha = {}   # normalized archive member path -> sha256
-    pending_links = []  # (key, link_target_normalized)
-    direct_keys = 0
-
-    with tarfile.open(fileobj=BytesIO(tar_bytes), mode="r:xz") as tf:
-        for m in tf.getmembers():
-            if not m.name.lower().endswith(".png"):
-                continue
-            norm_name = m.name.lstrip("./")
-            if m.isfile():
-                fobj = tf.extractfile(m)
-                if fobj is None:
-                    continue
-                pb = fobj.read()
-                if not pb.startswith(b"\x89PNG"):
-                    continue
-                h = hashlib.sha256(pb).hexdigest()
-                if h not in unique_pngs:
-                    unique_pngs[h] = pb
-                target_sha[norm_name] = h
-                target_sha[os.path.basename(norm_name)] = h
-                key = parse_any_srp_key(norm_name)
-                if key:
-                    key_to_sha[key] = h
-                    direct_keys += 1
-            elif m.issym() or m.islnk():
-                key = parse_any_srp_key(norm_name)
-                if not key:
-                    continue
-                if m.issym():
-                    base_dir = os.path.dirname(norm_name)
-                    resolved = os.path.normpath(os.path.join(base_dir, m.linkname)).replace("\\", "/").lstrip("./")
-                else:
-                    resolved = m.linkname.lstrip("./")
-                pending_links.append((key, resolved, os.path.basename(resolved)))
-
-    link_keys = 0
-    for key, resolved, bname in pending_links:
-        h = target_sha.get(resolved) or target_sha.get(bname)
-        if h:
-            key_to_sha[key] = h
-            link_keys += 1
-
+    direct_keys, link_keys = extract_tar_pngs(tar_bytes, "r:xz", key_to_sha, unique_pngs, key_source, "picons/picons")
     total = direct_keys + link_keys
-    print(f"[LAYER 2 DONE] picons/picons ({tag}): {total:,} SRP mappings ({direct_keys:,} direct + {link_keys:,} symlinks).")
+    print(f"[LAYER 5 DONE] picons/picons ({tag}): {total:,} SRP mappings ({direct_keys:,} direct + {link_keys:,} symlinks).")
     return total, tag
 
 
 # ==============================================================================
-# LAYER 3: PERSONAL `custom_srp/` OVERRIDES (HIGHEST PRIORITY!)
+# LAYER 6: `OwnerPlugins/logos` SMART GAP-FILLER (MISSING KEYS ONLY!)
 # ==============================================================================
-def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict):
+def parse_ownerplugins_mapping(mapping_text: str, sat_filter=None):
+    """
+    Parse `src_mapping.txt` lines formatted `1_0_... - <SNP_NAME> - <SAT>`.
+    Returns list of `(canonical_key, snp_name)` tuples (skipping UNKN & invalid entries).
+    """
+    entries = []
+    for raw_ln in mapping_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = [p.strip() for p in ln.split(" - ")]
+        if len(parts) < 2:
+            continue
+        ref_str, snp = parts[0], parts[1]
+        if not snp or snp.upper() == "UNKN" or "/" in snp or "\\" in snp or ".." in snp:
+            continue
+        if sat_filter and len(parts) >= 3:
+            sat_norm = normalize_sat_code(parts[2])
+            if sat_norm and sat_norm not in sat_filter:
+                continue
+        key = parse_any_srp_key(ref_str if ref_str.lower().endswith(".png") else f"{ref_str}.png")
+        if not key:
+            continue
+        entries.append((key, snp))
+    return entries
+
+
+def collect_ownerplugins_gaps(key_to_sha: dict, unique_pngs: dict, existing_disk_keys: set,
+                              max_gaps: int = 1500, sat_filter=None, max_dl_workers: int = 8,
+                              key_source=None):
+    print(f"\n[LAYER 6] Checking `OwnerPlugins/logos` smart gap-filler (max {max_gaps:,} missing logos)...")
+    if max_gaps <= 0:
+        print("  [SKIP] --max-owner-gaps <= 0.")
+        return 0
+    try:
+        mapping_txt = http_get(OWNERPLUGINS_MAPPING_URL, timeout=45, retries=2).decode("utf-8", errors="replace")
+    except Exception as e:
+        print(f"  [WARN] Could not fetch OwnerPlugins src_mapping.txt ({e}); skipping Layer 6.")
+        return 0
+
+    entries = parse_ownerplugins_mapping(mapping_txt, sat_filter=sat_filter)
+    snp_to_keys = {}
+    seen_missing_keys = set()
+    for key, snp in entries:
+        # STRICT NON-OVERWRITE: skip any key already covered by Layers 1..5 OR already on disk!
+        if key in key_to_sha or key in existing_disk_keys or key in seen_missing_keys:
+            continue
+        seen_missing_keys.add(key)
+        snp_to_keys.setdefault(snp, []).append(key)
+
+    if not snp_to_keys:
+        print(f"  [OK] 0 missing keys out of {len(entries):,} mapped entries — already 100% covered!")
+        return 0
+
+    # Prioritize SNPs that fill the most missing keys, capped at max_gaps unique logo fetches
+    ranked_snps = sorted(snp_to_keys.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:max_gaps]
+    print(f"  [OK] Found {len(seen_missing_keys):,} missing SRP keys ({len(snp_to_keys):,} unique logos) -> fetching up to {len(ranked_snps):,}...")
+
+    def dl_snp(item):
+        snp, keys = item
+        url = OWNERPLUGINS_LOGO_TMPL.format(snp=urllib.parse.quote(snp, safe=""))
+        try:
+            pb = http_get(url, timeout=20, retries=1)
+            if not pb.startswith(b"\x89PNG"):
+                return (snp, keys, None)
+            return (snp, keys, pb)
+        except Exception:
+            return (snp, keys, None)
+
+    filled_keys = 0
+    fetched_ok = 0
+    with ThreadPoolExecutor(max_workers=max_dl_workers) as pool:
+        for snp, keys, pb in pool.map(dl_snp, ranked_snps):
+            if not pb:
+                continue
+            fetched_ok += 1
+            for k in keys:
+                if k in key_to_sha or k in existing_disk_keys:
+                    continue
+                if _register_png(k, pb, key_to_sha, unique_pngs, key_source, "ownerplugins-gaps"):
+                    filled_keys += 1
+
+    print(f"[LAYER 6 DONE] OwnerPlugins/logos gap-filled {filled_keys:,} missing SRP keys ({fetched_ok:,} logos fetched).")
+    return filled_keys
+
+
+# ==============================================================================
+# LAYER 7: PERSONAL `custom_srp/` OVERRIDES (HIGHEST PRIORITY — ALWAYS WINS!)
+# ==============================================================================
+def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict, key_source=None):
     if not custom_dir or not os.path.isdir(custom_dir):
         return 0
     cnt = 0
@@ -504,23 +786,29 @@ def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict):
         try:
             with open(fp, "rb") as f:
                 pb = f.read()
-            if not pb.startswith(b"\x89PNG"):
-                continue
-            h = hashlib.sha256(pb).hexdigest()
-            if h not in unique_pngs:
-                unique_pngs[h] = pb
-            key_to_sha[key] = h
-            cnt += 1
+            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, "custom_srp"):
+                cnt += 1
         except OSError:
             continue
     if cnt:
-        print(f"\n[LAYER 3 DONE] Personal custom_srp/ overrides applied: {cnt:,} icons.")
+        print(f"\n[LAYER 7 DONE] Personal custom_srp/ overrides applied: {cnt:,} icons.")
     return cnt
 
 
 # ==============================================================================
 # SMART DELTA WRITER & OPTIONAL GIT PUSH
 # ==============================================================================
+def scan_existing_vpi_keys(s_dir: str) -> set:
+    keys = set()
+    if not os.path.isdir(s_dir):
+        return keys
+    with os.scandir(s_dir) as it:
+        for e in it:
+            if e.is_file() and e.name.endswith(".vpi"):
+                keys.add(e.name[:-4])
+    return keys
+
+
 def write_delta_vpi(s_dir: str, key_to_sha: dict, encoded_vpi: dict):
     os.makedirs(s_dir, exist_ok=True)
     added = 0
@@ -557,8 +845,11 @@ def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
     if tag_info:
         msg += f" [{tag_info}]"
     cmds = [
+        ["git", "config", "http.postBuffer", "524288000"],
         ["git", "add", ".nojekyll", "s/"],
-        ["git", "commit", "-m", msg],
+        ["git", "commit", "-q", "-m", msg],
+        ["git", "fetch", "origin", "main", "--depth=10"],
+        ["git", "rebase", "origin/main"],
         ["git", "push", "origin", "main"],
     ]
     for cmd in cmds:
@@ -568,21 +859,30 @@ def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
             if cmd[1] == "commit":
                 print("[GIT] Nothing staged to commit.")
                 return
+            if cmd[1] in ("fetch", "rebase"):
+                print(f"[GIT] Non-fatal {cmd[1]} warning (continuing to push)...")
+                continue
             raise RuntimeError(f"Git command failed: {' '.join(cmd)}")
     print("[GIT] Push complete! GitHub Pages will deploy the updated icons within ~60s.")
 
 
 def main():
     t0 = time.time()
-    ap = argparse.ArgumentParser(description="Auto-sync latest HD (148x126) true-alpha s/ picons for VEVA 4K")
+    ap = argparse.ArgumentParser(description="7-Layer HD (148x126) true-alpha s/ picon super-aggregator for VEVA 4K")
     ap.add_argument("--out-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "output_hd"),
                     help="Repo root directory containing s/ and .nojekyll")
     ap.add_argument("--custom-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "custom_srp"),
                     help="Optional personal custom SRP PNG override directory")
     ap.add_argument("--sats", default="ALL",
-                    help="Comma-separated orbital positions for Chocholousek (e.g. '7.0W,26.0E,13.0E,19.2E') or ALL")
-    ap.add_argument("--skip-chocho", action="store_true", help="Skip Chocholousek (picon.cz) layer")
-    ap.add_argument("--skip-picons", action="store_true", help="Skip official picons/picons GitHub layer")
+                    help="Comma-separated orbital positions (e.g. '7.0W,26.0E,13.0E,19.2E') or ALL")
+    ap.add_argument("--skip-nilesat", action="store_true", help="Skip Layer 1 (tar1971/picon-nilesat)")
+    ap.add_argument("--skip-dreambox", action="store_true", help="Skip Layer 2 (dreamboxone/online-picons)")
+    ap.add_argument("--skip-movistar", action="store_true", help="Skip Layer 3 (jungla-team Movistar+)")
+    ap.add_argument("--skip-chocho", action="store_true", help="Skip Layer 4 (Chocholousek picon.cz)")
+    ap.add_argument("--skip-picons", action="store_true", help="Skip Layer 5 (official picons/picons GitHub)")
+    ap.add_argument("--skip-owner", action="store_true", help="Skip Layer 6 (OwnerPlugins/logos gap-filler)")
+    ap.add_argument("--max-owner-gaps", type=int, default=1500,
+                    help="Max unique missing logos to fetch from OwnerPlugins/logos per run (default 1500)")
     ap.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Max palette colors (default 63)")
     ap.add_argument("--workers", type=int, default=0, help="CPU worker processes (0 = auto)")
     ap.add_argument("--git-push", action="store_true", help="Automatically git add/commit/push changes to origin main")
@@ -597,22 +897,57 @@ def main():
 
     sat_filter = None
     if args.sats.strip().upper() != "ALL":
-        sat_filter = {s.strip().upper() for s in args.sats.split(",") if s.strip()}
+        sat_filter = set()
+        for raw_s in args.sats.split(","):
+            raw_s = raw_s.strip()
+            if not raw_s:
+                continue
+            sat_filter.add(normalize_sat_code(raw_s) or raw_s.upper())
 
+    existing_disk_keys = scan_existing_vpi_keys(s_dir)
     key_to_sha  = {}
     unique_pngs = {}
+    key_source  = {}
+    layer_raw   = {
+        "tar1971": 0,
+        "dreamboxone": 0,
+        "jungla-team": 0,
+        "chocholousek": 0,
+        "picons/picons": 0,
+        "ownerplugins-gaps": 0,
+        "custom_srp": 0,
+    }
 
-    # Layer 1: Chocholousek (ALL 46+ orbital satellites: strong on 7.0W Nilesat, 8.0W, 26.0E Badr, etc.)
+    # Layer 1: tar1971/picon-nilesat (MENA / Nilesat 7W)
+    if not args.skip_nilesat:
+        layer_raw["tar1971"] = collect_tar1971_nilesat(key_to_sha, unique_pngs, key_source=key_source)
+
+    # Layer 2: dreamboxone/online-picons (40 orbital satellites .tar.gz)
+    if not args.skip_dreambox:
+        layer_raw["dreamboxone"] = collect_dreamboxone(key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source)
+
+    # Layer 3: jungla-team/Picon-enigma2-Movistar (Astra 19.2E Movistar+ transparent)
+    if not args.skip_movistar:
+        layer_raw["jungla-team"] = collect_jungla_movistar(key_to_sha, unique_pngs, key_source=key_source)
+
+    # Layer 4: ChocholousekPicons (picon.cz 46+ orbital satellites 220x132 transparent)
     if not args.skip_chocho:
-        collect_chocholousek(key_to_sha, unique_pngs, sat_filter=sat_filter)
+        layer_raw["chocholousek"] = collect_chocholousek(key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source)
 
-    # Layer 2: Official picons/picons latest release (freshest multi-sat European/MENA transparent PNGs)
+    # Layer 5: Official picons/picons latest GitHub release (freshest global upstream)
     tag_info = None
     if not args.skip_picons:
-        _, tag_info = collect_picons_github(key_to_sha, unique_pngs)
+        layer_raw["picons/picons"], tag_info = collect_picons_github(key_to_sha, unique_pngs, key_source=key_source)
 
-    # Layer 3: Personal custom_srp/ overrides (always wins!)
-    collect_custom_srp(args.custom_dir, key_to_sha, unique_pngs)
+    # Layer 6: OwnerPlugins/logos smart gap-filler (strictly missing keys ONLY!)
+    if not args.skip_owner:
+        layer_raw["ownerplugins-gaps"] = collect_ownerplugins_gaps(
+            key_to_sha, unique_pngs, existing_disk_keys,
+            max_gaps=args.max_owner_gaps, sat_filter=sat_filter, key_source=key_source,
+        )
+
+    # Layer 7: Personal custom_srp/ overrides (highest priority — ALWAYS wins!)
+    layer_raw["custom_srp"] = collect_custom_srp(args.custom_dir, key_to_sha, unique_pngs, key_source=key_source)
 
     # Keep only unique PNGs actually referenced by final merged keys
     referenced = set(key_to_sha.values())
@@ -624,7 +959,11 @@ def main():
 
     added, updated, unchanged = write_delta_vpi(s_dir, key_to_sha, encoded_vpi)
 
-    # Compute final s/ inventory stats
+    # Compute per-source final wins & final s/ inventory stats
+    win_counts = {k: 0 for k in layer_raw}
+    for src in key_source.values():
+        win_counts[src] = win_counts.get(src, 0) + 1
+
     tot_files = 0
     tot_bytes = 0
     max_b = 0
@@ -638,13 +977,18 @@ def main():
                     max_b = sz
 
     dt = time.time() - t0
-    print("\n================ VEVA 4K HD s/ AUTO-SYNC SUMMARY ================")
+    print("\n================ VEVA 4K HD s/ 7-LAYER AUTO-SYNC SUMMARY ================")
+    print(f"  {'Source Layer':<22s} | {'Parsed Maps':>12s} | {'Final Wins':>12s}")
+    print(f"  {'-'*22}-+-{'-'*12}-+-{'-'*12}")
+    for name in ("tar1971", "dreamboxone", "jungla-team", "chocholousek", "picons/picons", "ownerplugins-gaps", "custom_srp"):
+        print(f"  {name:<22s} | {layer_raw[name]:>12,d} | {win_counts[name]:>12,d}")
+    print(f"  {'-'*52}")
     print(f"  New icons added    : +{added:,}")
     print(f"  Existing updated   : {updated:,}")
     print(f"  Unchanged skipped  : {unchanged:,}")
     print(f"  Total s/ inventory : {tot_files:,} files | {tot_bytes/(1024*1024):.2f} MB | max={max_b:,} B (<=14,000 B)")
     print(f"  Elapsed            : {dt:.1f}s")
-    print("=================================================================")
+    print("=========================================================================")
 
     if args.git_push:
         git_commit_and_push(out_dir, added, updated, tag_info or "")

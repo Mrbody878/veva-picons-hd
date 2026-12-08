@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       sats:
-        description: "Orbital satellites for Chocholousek (ALL or comma list like 7.0W,8.0W,26.0E,13.0E,19.2E)"
+        description: "Orbital satellites (ALL or comma list like 7.0W,8.0W,26.0E,13.0E,19.2E)"
         required: false
         default: "ALL"
+      max_owner_gaps:
+        description: "Max missing logos to gap-fill from OwnerPlugins/logos per run"
+        required: false
+        default: "1500"
 
 permissions:
   contents: write
@@ -21,7 +25,7 @@ concurrency:
 jobs:
   sync-hd-picons:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - name: Checkout veva-picons-hd
         uses: actions/checkout@v6
@@ -39,12 +43,13 @@ jobs:
           sudo apt-get install -y -qq p7zip-full
           python -m pip install --quiet --upgrade pip pillow
 
-      - name: Run 3-Layer HD s/ Picon Sync (Chocholousek ALL + picons/picons + custom_srp)
+      - name: Run 7-Layer HD s/ Picon Super-Aggregator
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           SATS="${{ github.event.inputs.sats || 'ALL' }}"
-          python scripts/sync_hd_picons_auto.py --out-dir . --custom-dir custom_srp --sats "$SATS"
+          MAX_GAPS="${{ github.event.inputs.max_owner_gaps || '1500' }}"
+          python scripts/sync_hd_picons_auto.py --out-dir . --custom-dir custom_srp --sats "$SATS" --max-owner-gaps "$MAX_GAPS"
 
       - name: Commit & Push Updated s/ Picons (Delta Only)
         run: |
