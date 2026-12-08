@@ -50,6 +50,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config http.postBuffer 524288000
           git add .nojekyll s/
           if git diff --cached --quiet; then
             echo "Already 100% up to date — no new or changed s/ picons."
@@ -57,5 +58,8 @@ jobs:
           fi
           TODAY=$(date -u +"%Y-%m-%d")
           CHANGED=$(git diff --cached --name-only | wc -l)
-          git commit -m "Auto-sync HD s/ picons ($TODAY): $CHANGED files updated"
+          echo "Committing $CHANGED new/updated HD s/ picons..."
+          git commit -q -m "Auto-sync HD s/ picons ($TODAY): $CHANGED files updated"
+          git fetch origin main --depth=10 || true
+          git rebase origin/main || true
           git push origin main
