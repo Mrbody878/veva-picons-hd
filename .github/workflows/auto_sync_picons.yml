@@ -1,0 +1,61 @@
+name: Auto-Sync VEVA 4K HD Channel Picons (s/)
+
+on:
+  schedule:
+    # Runs automatically every Sunday at 03:00 UTC
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      sats:
+        description: "Orbital satellites for Chocholousek (ALL or comma list like 7.0W,8.0W,26.0E,13.0E,19.2E)"
+        required: false
+        default: "ALL"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: veva-picons-hd-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-hd-picons:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout veva-picons-hd
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install p7zip & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full
+          python -m pip install --quiet --upgrade pip pillow
+
+      - name: Run 3-Layer HD s/ Picon Sync (Chocholousek ALL + picons/picons + custom_srp)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SATS="${{ github.event.inputs.sats || 'ALL' }}"
+          python scripts/sync_hd_picons_auto.py --out-dir . --custom-dir custom_srp --sats "$SATS"
+
+      - name: Commit & Push Updated s/ Picons (Delta Only)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .nojekyll s/
+          if git diff --cached --quiet; then
+            echo "Already 100% up to date — no new or changed s/ picons."
+            exit 0
+          fi
+          TODAY=$(date -u +"%Y-%m-%d")
+          CHANGED=$(git diff --cached --name-only | wc -l)
+          git commit -m "Auto-sync HD s/ picons ($TODAY): $CHANGED files updated"
+          git push origin main
