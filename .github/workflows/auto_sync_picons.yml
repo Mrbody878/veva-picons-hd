@@ -2,8 +2,8 @@ name: Auto-Sync VEVA 4K HD Channel Picons (s/)
 
 on:
   schedule:
-    # Runs automatically every Sunday at 03:00 UTC
-    - cron: "0 3 * * 0"
+    # Runs automatically every day at 03:00 UTC (05:00 Cairo)
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       sats:

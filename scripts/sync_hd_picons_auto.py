@@ -19,6 +19,7 @@ import re
 import sys
 import json
 import time
+import calendar
 import struct
 import shutil
 import hashlib
@@ -29,6 +30,7 @@ import argparse
 import subprocess
 import urllib.parse
 import urllib.request
+from collections import Counter
 from io import BytesIO
 from datetime import datetime, timezone
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -246,23 +248,185 @@ def normalize_sat_code(sat_text: str):
     return f"{deg:.1f}{hemi}"
 
 
-def _register_png(key: str, pb: bytes, key_to_sha: dict, unique_pngs: dict,
-                  key_source=None, source_name: str = "") -> bool:
-    if not pb or not pb.startswith(b"\x89PNG"):
+# Smart Newest-Wins (`mtime` + Bulk-CI Guard) Layer Priorities & Constants
+LAYER_PRIORITY = {
+    "ownerplugins-gaps": 0,
+    "tar1971": 1,
+    "dreamboxone": 2,
+    "jungla-team": 3,
+    "chocholousek": 4,
+    "picons/picons": 5,
+    "custom_srp": 100,
+}
+MIN_VALID_MTIME = 1262304000  # 2010-01-01 00:00:00 UTC
+
+
+def _is_valid_mtime(mt: int, now_ts: int = None) -> bool:
+    if now_ts is None:
+        now_ts = int(time.time())
+    return MIN_VALID_MTIME <= int(mt) <= now_ts + 86400
+
+
+def detect_bulk_ci(mtimes: list) -> tuple:
+    """
+    Detect whether an archive's PNG timestamps are real per-file edit mtimes or a
+    single-day CI bulk repack.
+    Returns `(is_bulk: bool, bulk_ts: int)`:
+      - Filter valid epoch timestamps (`2010-01-01 <= mt <= now + 86400`).
+      - If `len(valid) >= 20` and the single most-common UTC day accounts for
+        `>= 90%` of valid files -> `(True, max(valid))` (`[BULK CI]`).
+      - Otherwise -> `(False, 0)` (`[REAL mtimes]`).
+    """
+    now_ts = int(time.time())
+    valid = [int(mt) for mt in mtimes if _is_valid_mtime(mt, now_ts)]
+    if len(valid) >= 20:
+        day_counts = Counter(mt // 86400 for mt in valid)
+        _, top_cnt = day_counts.most_common(1)[0]
+        if top_cnt * 100 >= len(valid) * 90:
+            return (True, max(valid))
+    return (False, 0)
+
+
+def _should_accept_entry(
+    key: str,
+    new_prio: int,
+    new_mt: int,
+    new_real: bool,
+    new_bulk_ts: int,
+    key_to_sha: dict,
+    key_meta: dict,
+    priority_only: bool = False,
+    newest_wins_stats: dict = None,
+) -> bool:
+    """Smart Newest-Wins conflict resolution matrix (default ON; --priority-only uses static prio)."""
+    if key not in key_to_sha:
+        return True
+    if key_meta is None or key not in key_meta:
+        return True
+
+    cur_prio, cur_mt, cur_real, cur_bulk_ts, _cur_src = key_meta[key]
+
+    # Rule 1: custom_srp (prio == 100) ALWAYS wins and is NEVER overwritten
+    if new_prio == 100:
+        return True
+    if cur_prio == 100:
         return False
-    h = hashlib.sha256(pb).hexdigest()
-    if h not in unique_pngs:
-        unique_pngs[h] = pb
-    key_to_sha[key] = h
+
+    # Rule 2: ownerplugins-gaps (prio == 0) is a STRICT gap-filler — NEVER overwrites existing keys
+    if new_prio == 0:
+        return False
+    if cur_prio == 0:
+        return True
+
+    # Rule 3: legacy --priority-only mode
+    if priority_only:
+        return new_prio >= cur_prio
+
+    # Rule 4: Both have REAL mtimes
+    if new_real and cur_real:
+        if new_mt > cur_mt + 86400:
+            if new_prio < cur_prio and newest_wins_stats is not None:
+                newest_wins_stats["overrode_older_higher_prio"] += 1
+            return True
+        if cur_mt > new_mt + 86400:
+            if new_prio > cur_prio and newest_wins_stats is not None:
+                newest_wins_stats["blocked_older_higher_prio"] += 1
+            return False
+        # Within 1-day tie: higher static prio wins
+        return new_prio >= cur_prio
+
+    # Rule 5: One REAL mtime, one BULK CI (or non-real)
+    if new_real != cur_real:
+        recent_cutoff = int(time.time()) - 365 * 86400
+        if new_real:
+            # Incoming is REAL, current is BULK CI
+            if new_mt > cur_bulk_ts or new_mt >= recent_cutoff:
+                if new_prio < cur_prio and newest_wins_stats is not None:
+                    newest_wins_stats["overrode_older_higher_prio"] += 1
+                return True
+            return new_prio >= cur_prio
+        else:
+            # Current is REAL, incoming is BULK CI
+            if cur_mt > new_bulk_ts or cur_mt >= recent_cutoff:
+                if new_prio > cur_prio and newest_wins_stats is not None:
+                    newest_wins_stats["blocked_older_higher_prio"] += 1
+                return False
+            return new_prio >= cur_prio
+
+    # Rule 6: Both BULK CI (or non-real) -> higher static prio wins
+    return new_prio >= cur_prio
+
+
+def _register_sha(
+    key: str,
+    sha_hex: str,
+    key_to_sha: dict,
+    key_source=None,
+    source_name: str = "",
+    key_meta: dict = None,
+    mtime: int = 0,
+    is_real_mtime: bool = False,
+    bulk_ts: int = 0,
+    priority_only: bool = False,
+    newest_wins_stats: dict = None,
+) -> bool:
+    new_prio = LAYER_PRIORITY.get(source_name, 0)
+    if not _should_accept_entry(
+        key, new_prio, int(mtime), bool(is_real_mtime), int(bulk_ts),
+        key_to_sha, key_meta, priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+    ):
+        return False
+    key_to_sha[key] = sha_hex
     if key_source is not None and source_name:
         key_source[key] = source_name
+    if key_meta is not None:
+        key_meta[key] = (new_prio, int(mtime), bool(is_real_mtime), int(bulk_ts), source_name)
     return True
 
 
-def extract_zip_pngs(zip_bytes: bytes, key_to_sha: dict, unique_pngs: dict,
-                     key_source=None, source_name: str = "") -> int:
-    """Extract all SRP PNGs from an in-memory .zip archive."""
-    cnt = 0
+def _register_png(
+    key: str,
+    pb: bytes,
+    key_to_sha: dict,
+    unique_pngs: dict,
+    key_source=None,
+    source_name: str = "",
+    key_meta: dict = None,
+    mtime: int = 0,
+    is_real_mtime: bool = False,
+    bulk_ts: int = 0,
+    priority_only: bool = False,
+    newest_wins_stats: dict = None,
+) -> bool:
+    if not pb or not pb.startswith(b"\x89PNG"):
+        return False
+    h = hashlib.sha256(pb).hexdigest()
+    accepted = _register_sha(
+        key, h, key_to_sha,
+        key_source=key_source, source_name=source_name,
+        key_meta=key_meta, mtime=mtime, is_real_mtime=is_real_mtime, bulk_ts=bulk_ts,
+        priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+    )
+    if accepted and h not in unique_pngs:
+        unique_pngs[h] = pb
+    return accepted
+
+
+def extract_zip_pngs(
+    zip_bytes: bytes,
+    key_to_sha: dict,
+    unique_pngs: dict,
+    key_source=None,
+    source_name: str = "",
+    key_meta: dict = None,
+    priority_only: bool = False,
+    newest_wins_stats: dict = None,
+    archive_info: dict = None,
+) -> int:
+    """Extract all SRP PNGs from an in-memory .zip archive with UTC mtime + BULK CI detection."""
+    parsed = []
+    all_mtimes = []
+    now_ts = int(time.time())
     with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
         for zi in zf.infolist():
             if zi.is_dir():
@@ -274,17 +438,53 @@ def extract_zip_pngs(zip_bytes: bytes, key_to_sha: dict, unique_pngs: dict,
                 pb = zf.read(zi)
             except Exception:
                 continue
-            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, source_name):
-                cnt += 1
+            if not pb or not pb.startswith(b"\x89PNG"):
+                continue
+            try:
+                mt = int(calendar.timegm(zi.date_time + (0, 0, 0)))
+            except Exception:
+                mt = 0
+            all_mtimes.append(mt)
+            parsed.append((key, pb, mt))
+
+    is_bulk, bulk_ts = detect_bulk_ci(all_mtimes)
+    if archive_info is not None:
+        archive_info["is_bulk"] = is_bulk
+        archive_info["bulk_ts"] = bulk_ts
+        archive_info["label"] = "[BULK CI]" if is_bulk else "[REAL mtimes]"
+
+    cnt = 0
+    for key, pb, mt in parsed:
+        is_real = (not is_bulk) and _is_valid_mtime(mt, now_ts)
+        _register_png(
+            key, pb, key_to_sha, unique_pngs,
+            key_source=key_source, source_name=source_name,
+            key_meta=key_meta, mtime=mt, is_real_mtime=is_real, bulk_ts=bulk_ts,
+            priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+        )
+        cnt += 1
     return cnt
 
 
-def extract_tar_pngs(tar_bytes: bytes, mode: str, key_to_sha: dict, unique_pngs: dict,
-                     key_source=None, source_name: str = ""):
-    """Extract all SRP PNGs (direct files + resolved symlinks/hardlinks) from an in-memory tar archive."""
+def extract_tar_pngs(
+    tar_bytes: bytes,
+    mode: str,
+    key_to_sha: dict,
+    unique_pngs: dict,
+    key_source=None,
+    source_name: str = "",
+    key_meta: dict = None,
+    priority_only: bool = False,
+    newest_wins_stats: dict = None,
+    archive_info: dict = None,
+):
+    """Extract all SRP PNGs (direct files + resolved symlinks/hardlinks) with mtime + BULK CI detection."""
     target_sha = {}
+    target_mtime = {}
+    direct_entries = []
     pending_links = []
-    direct_keys = 0
+    all_mtimes = []
+    now_ts = int(time.time())
 
     with tarfile.open(fileobj=BytesIO(tar_bytes), mode=mode) as tf:
         for m in tf.getmembers():
@@ -304,14 +504,16 @@ def extract_tar_pngs(tar_bytes: bytes, mode: str, key_to_sha: dict, unique_pngs:
                 h = hashlib.sha256(pb).hexdigest()
                 if h not in unique_pngs:
                     unique_pngs[h] = pb
+                mt = int(m.mtime)
+                all_mtimes.append(mt)
+                bname = os.path.basename(norm_name)
                 target_sha[norm_name] = h
-                target_sha[os.path.basename(norm_name)] = h
+                target_sha[bname] = h
+                target_mtime[norm_name] = mt
+                target_mtime[bname] = mt
                 key = parse_any_srp_key(norm_name)
                 if key:
-                    key_to_sha[key] = h
-                    if key_source is not None and source_name:
-                        key_source[key] = source_name
-                    direct_keys += 1
+                    direct_entries.append((key, h, mt))
             elif m.issym() or m.islnk():
                 key = parse_any_srp_key(norm_name)
                 if not key:
@@ -323,13 +525,35 @@ def extract_tar_pngs(tar_bytes: bytes, mode: str, key_to_sha: dict, unique_pngs:
                     resolved = m.linkname.lstrip("./")
                 pending_links.append((key, resolved, os.path.basename(resolved)))
 
+    is_bulk, bulk_ts = detect_bulk_ci(all_mtimes)
+    if archive_info is not None:
+        archive_info["is_bulk"] = is_bulk
+        archive_info["bulk_ts"] = bulk_ts
+        archive_info["label"] = "[BULK CI]" if is_bulk else "[REAL mtimes]"
+
+    direct_keys = 0
+    for key, h, mt in direct_entries:
+        is_real = (not is_bulk) and _is_valid_mtime(mt, now_ts)
+        _register_sha(
+            key, h, key_to_sha,
+            key_source=key_source, source_name=source_name,
+            key_meta=key_meta, mtime=mt, is_real_mtime=is_real, bulk_ts=bulk_ts,
+            priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+        )
+        direct_keys += 1
+
     link_keys = 0
     for key, resolved, bname in pending_links:
         h = target_sha.get(resolved) or target_sha.get(bname)
         if h:
-            key_to_sha[key] = h
-            if key_source is not None and source_name:
-                key_source[key] = source_name
+            mt = target_mtime.get(resolved, target_mtime.get(bname, 0))
+            is_real = (not is_bulk) and _is_valid_mtime(mt, now_ts)
+            _register_sha(
+                key, h, key_to_sha,
+                key_source=key_source, source_name=source_name,
+                key_meta=key_meta, mtime=mt, is_real_mtime=is_real, bulk_ts=bulk_ts,
+                priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+            )
             link_keys += 1
 
     return direct_keys, link_keys
@@ -424,20 +648,30 @@ def batch_encode_unique_pngs(unique_pngs: dict, max_colors: int, workers: int) -
 # ==============================================================================
 # LAYER 1: `tar1971/picon-nilesat` (DEDICATED MENA / NILESAT 7.0W PACK)
 # ==============================================================================
-def collect_tar1971_nilesat(key_to_sha: dict, unique_pngs: dict, key_source=None):
+def collect_tar1971_nilesat(key_to_sha: dict, unique_pngs: dict, key_source=None,
+                            key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print("\n[LAYER 1] Fetching `tar1971/picon-nilesat` (MENA / Nilesat 7.0W packs)...")
     total = 0
     for url in TAR1971_URLS:
         name = os.path.basename(url)
         try:
             data = http_get(url, timeout=90, retries=2)
+            ainfo = {}
             if name.lower().endswith(".zip") or data.startswith(b"PK\x03\x04"):
-                cnt = extract_zip_pngs(data, key_to_sha, unique_pngs, key_source, "tar1971")
+                cnt = extract_zip_pngs(
+                    data, key_to_sha, unique_pngs, key_source, "tar1971",
+                    key_meta=key_meta, priority_only=priority_only,
+                    newest_wins_stats=newest_wins_stats, archive_info=ainfo,
+                )
             else:
-                d_cnt, l_cnt = extract_tar_pngs(data, "r:gz", key_to_sha, unique_pngs, key_source, "tar1971")
+                d_cnt, l_cnt = extract_tar_pngs(
+                    data, "r:gz", key_to_sha, unique_pngs, key_source, "tar1971",
+                    key_meta=key_meta, priority_only=priority_only,
+                    newest_wins_stats=newest_wins_stats, archive_info=ainfo,
+                )
                 cnt = d_cnt + l_cnt
             total += cnt
-            print(f"  [OK] {name}: +{cnt:,} SRP icons ({len(data)/(1024*1024):.1f} MB)")
+            print(f"  [OK] {name}: +{cnt:,} SRP icons ({len(data)/(1024*1024):.1f} MB) {ainfo.get('label', '')}")
         except Exception as e:
             print(f"  [WARN] {name} skipped ({e})")
     print(f"[LAYER 1 DONE] tar1971/picon-nilesat contributed {total:,} SRP mappings.")
@@ -448,7 +682,8 @@ def collect_tar1971_nilesat(key_to_sha: dict, unique_pngs: dict, key_source=None
 # LAYER 2: `dreamboxone/online-picons` (40 ORBITAL SATELLITES .tar.gz)
 # ==============================================================================
 def collect_dreamboxone(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
-                        max_dl_workers: int = 4, key_source=None):
+                        max_dl_workers: int = 4, key_source=None,
+                        key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print("\n[LAYER 2] Querying `dreamboxone/online-picons` orbital satellite packs...")
     try:
         items = json.loads(http_get(DREAMBOXONE_CONTENTS_API, timeout=30).decode("utf-8"))
@@ -489,10 +724,15 @@ def collect_dreamboxone(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
                 print(f"    [{idx}/{len(packs)}] {label}: skipped ({err})")
                 continue
             try:
-                d_cnt, l_cnt = extract_tar_pngs(data, "r:gz", key_to_sha, unique_pngs, key_source, "dreamboxone")
+                ainfo = {}
+                d_cnt, l_cnt = extract_tar_pngs(
+                    data, "r:gz", key_to_sha, unique_pngs, key_source, "dreamboxone",
+                    key_meta=key_meta, priority_only=priority_only,
+                    newest_wins_stats=newest_wins_stats, archive_info=ainfo,
+                )
                 cnt = d_cnt + l_cnt
                 total += cnt
-                print(f"    [{idx}/{len(packs)}] {label}: +{cnt:,} SRP icons ({len(data)/1024:.0f} KB)")
+                print(f"    [{idx}/{len(packs)}] {label}: +{cnt:,} SRP icons ({len(data)/1024:.0f} KB) {ainfo.get('label', '')}")
             except Exception as e:
                 print(f"    [{idx}/{len(packs)}] {label}: tar.gz extract failed ({e})")
 
@@ -503,7 +743,8 @@ def collect_dreamboxone(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
 # ==============================================================================
 # LAYER 3: `jungla-team/Picon-enigma2-Movistar` (ASTRA 19.2E TRANSPARENT)
 # ==============================================================================
-def collect_jungla_movistar(key_to_sha: dict, unique_pngs: dict, key_source=None):
+def collect_jungla_movistar(key_to_sha: dict, unique_pngs: dict, key_source=None,
+                            key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print("\n[LAYER 3] Checking `jungla-team/Picon-enigma2-Movistar` latest release...")
     try:
         rel = json.loads(http_get(JUNGLA_RELEASES_API, timeout=30).decode("utf-8"))
@@ -531,8 +772,13 @@ def collect_jungla_movistar(key_to_sha: dict, unique_pngs: dict, key_source=None
     print(f"  [DL] Downloading {asset['name']} ({tag}, {asset.get('size', 0)/(1024*1024):.1f} MB)...")
     try:
         zip_bytes = http_get(asset["browser_download_url"], timeout=120, retries=2)
-        cnt = extract_zip_pngs(zip_bytes, key_to_sha, unique_pngs, key_source, "jungla-team")
-        print(f"[LAYER 3 DONE] jungla-team ({tag}) contributed {cnt:,} SRP mappings.")
+        ainfo = {}
+        cnt = extract_zip_pngs(
+            zip_bytes, key_to_sha, unique_pngs, key_source, "jungla-team",
+            key_meta=key_meta, priority_only=priority_only,
+            newest_wins_stats=newest_wins_stats, archive_info=ainfo,
+        )
+        print(f"[LAYER 3 DONE] jungla-team ({tag}) contributed {cnt:,} SRP mappings {ainfo.get('label', '')}.")
         return cnt
     except Exception as e:
         print(f"  [WARN] jungla-team download/extract failed ({e}); skipping Layer 3.")
@@ -543,7 +789,8 @@ def collect_jungla_movistar(key_to_sha: dict, unique_pngs: dict, key_source=None
 # LAYER 4: CHOCHOLOUSEK (picon.cz) — ALL 46+ ORBITAL SATELLITES
 # ==============================================================================
 def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
-                         max_dl_workers: int = 4, key_source=None):
+                         max_dl_workers: int = 4, key_source=None,
+                         key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print("\n[LAYER 4] Fetching ChocholousekPicons (picon.cz) orbital satellite index...")
     seven_z = find_7z_binary()
     has_py7zr = False
@@ -585,6 +832,7 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
 
     print(f"  [OK] Found {len(packs)} orbital satellite 220x132 transparent packs -> downloading...")
     added_keys = 0
+    now_ts = int(time.time())
 
     def dl_one(item):
         pid, sat = item
@@ -617,7 +865,8 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
                     print(f"    [{idx}/{len(packs)}] {sat}: 7z extract failed")
                     continue
 
-                sat_cnt = 0
+                sat_items = []
+                sat_mtimes = []
                 for root, _, files in os.walk(ext_d):
                     for fn in files:
                         key = parse_any_srp_key(fn)
@@ -627,13 +876,29 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
                         try:
                             with open(fp, "rb") as f:
                                 pb = f.read()
-                            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, "chocholousek"):
-                                sat_cnt += 1
-                                added_keys += 1
+                            if not pb or not pb.startswith(b"\x89PNG"):
+                                continue
+                            mt = int(os.path.getmtime(fp))
+                            sat_mtimes.append(mt)
+                            sat_items.append((key, pb, mt))
                         except OSError:
                             continue
+
+                is_bulk, bulk_ts = detect_bulk_ci(sat_mtimes)
+                label_tag = "[BULK CI]" if is_bulk else "[REAL mtimes]"
+                sat_cnt = 0
+                for key, pb, mt in sat_items:
+                    is_real = (not is_bulk) and _is_valid_mtime(mt, now_ts)
+                    _register_png(
+                        key, pb, key_to_sha, unique_pngs,
+                        key_source=key_source, source_name="chocholousek",
+                        key_meta=key_meta, mtime=mt, is_real_mtime=is_real, bulk_ts=bulk_ts,
+                        priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+                    )
+                    sat_cnt += 1
+                    added_keys += 1
                 shutil.rmtree(ext_d, ignore_errors=True)
-                print(f"    [{idx}/{len(packs)}] {sat}: +{sat_cnt:,} SRP icons ({len(data)/1024:.0f} KB)")
+                print(f"    [{idx}/{len(packs)}] {sat}: +{sat_cnt:,} SRP icons ({len(data)/1024:.0f} KB) {label_tag}")
 
     print(f"[LAYER 4 DONE] Chocholousek contributed {added_keys:,} SRP mappings.")
     return added_keys
@@ -642,7 +907,8 @@ def collect_chocholousek(key_to_sha: dict, unique_pngs: dict, sat_filter=None,
 # ==============================================================================
 # LAYER 5: OFFICIAL `picons/picons` LATEST GITHUB RELEASE (.symlink.tar.xz)
 # ==============================================================================
-def collect_picons_github(key_to_sha: dict, unique_pngs: dict, key_source=None):
+def collect_picons_github(key_to_sha: dict, unique_pngs: dict, key_source=None,
+                          key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print("\n[LAYER 5] Checking official `picons/picons` latest GitHub release...")
     try:
         rel = json.loads(http_get(PICONS_RELEASES_API, timeout=30).decode("utf-8"))
@@ -676,9 +942,14 @@ def collect_picons_github(key_to_sha: dict, unique_pngs: dict, key_source=None):
         print(f"  [WARN] Download failed ({e}); skipping Layer 5.")
         return 0, tag
 
-    direct_keys, link_keys = extract_tar_pngs(tar_bytes, "r:xz", key_to_sha, unique_pngs, key_source, "picons/picons")
+    ainfo = {}
+    direct_keys, link_keys = extract_tar_pngs(
+        tar_bytes, "r:xz", key_to_sha, unique_pngs, key_source, "picons/picons",
+        key_meta=key_meta, priority_only=priority_only,
+        newest_wins_stats=newest_wins_stats, archive_info=ainfo,
+    )
     total = direct_keys + link_keys
-    print(f"[LAYER 5 DONE] picons/picons ({tag}): {total:,} SRP mappings ({direct_keys:,} direct + {link_keys:,} symlinks).")
+    print(f"[LAYER 5 DONE] picons/picons ({tag}): {total:,} SRP mappings ({direct_keys:,} direct + {link_keys:,} symlinks) {ainfo.get('label', '')}.")
     return total, tag
 
 
@@ -714,7 +985,7 @@ def parse_ownerplugins_mapping(mapping_text: str, sat_filter=None):
 
 def collect_ownerplugins_gaps(key_to_sha: dict, unique_pngs: dict, existing_disk_keys: set,
                               max_gaps: int = 1500, sat_filter=None, max_dl_workers: int = 8,
-                              key_source=None):
+                              key_source=None, key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     print(f"\n[LAYER 6] Checking `OwnerPlugins/logos` smart gap-filler (max {max_gaps:,} missing logos)...")
     if max_gaps <= 0:
         print("  [SKIP] --max-owner-gaps <= 0.")
@@ -764,7 +1035,12 @@ def collect_ownerplugins_gaps(key_to_sha: dict, unique_pngs: dict, existing_disk
             for k in keys:
                 if k in key_to_sha or k in existing_disk_keys:
                     continue
-                if _register_png(k, pb, key_to_sha, unique_pngs, key_source, "ownerplugins-gaps"):
+                if _register_png(
+                    k, pb, key_to_sha, unique_pngs,
+                    key_source=key_source, source_name="ownerplugins-gaps",
+                    key_meta=key_meta, mtime=0, is_real_mtime=False, bulk_ts=0,
+                    priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+                ):
                     filled_keys += 1
 
     print(f"[LAYER 6 DONE] OwnerPlugins/logos gap-filled {filled_keys:,} missing SRP keys ({fetched_ok:,} logos fetched).")
@@ -774,10 +1050,12 @@ def collect_ownerplugins_gaps(key_to_sha: dict, unique_pngs: dict, existing_disk
 # ==============================================================================
 # LAYER 7: PERSONAL `custom_srp/` OVERRIDES (HIGHEST PRIORITY — ALWAYS WINS!)
 # ==============================================================================
-def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict, key_source=None):
+def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict, key_source=None,
+                       key_meta=None, priority_only: bool = False, newest_wins_stats=None):
     if not custom_dir or not os.path.isdir(custom_dir):
         return 0
     cnt = 0
+    now_ts = int(time.time())
     for fn in sorted(os.listdir(custom_dir)):
         key = parse_any_srp_key(fn)
         if not key:
@@ -786,7 +1064,13 @@ def collect_custom_srp(custom_dir: str, key_to_sha: dict, unique_pngs: dict, key
         try:
             with open(fp, "rb") as f:
                 pb = f.read()
-            if _register_png(key, pb, key_to_sha, unique_pngs, key_source, "custom_srp"):
+            mt = int(os.path.getmtime(fp))
+            if _register_png(
+                key, pb, key_to_sha, unique_pngs,
+                key_source=key_source, source_name="custom_srp",
+                key_meta=key_meta, mtime=mt, is_real_mtime=_is_valid_mtime(mt, now_ts), bulk_ts=0,
+                priority_only=priority_only, newest_wins_stats=newest_wins_stats,
+            ):
                 cnt += 1
         except OSError:
             continue
@@ -837,7 +1121,16 @@ def write_delta_vpi(s_dir: str, key_to_sha: dict, encoded_vpi: dict):
 
 
 def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
-    if added == 0 and updated == 0:
+    add_paths = [".nojekyll", "s/"]
+    has_meta_changes = False
+    for extra_rel in ("scripts/sync_hd_picons_auto.py", ".github/workflows/auto_sync_picons.yml"):
+        if os.path.exists(os.path.join(repo_dir, *extra_rel.split("/"))):
+            add_paths.append(extra_rel)
+            st = subprocess.run(["git", "status", "--porcelain", extra_rel],
+                                cwd=repo_dir, capture_output=True, text=True)
+            if st.stdout.strip():
+                has_meta_changes = True
+    if added == 0 and updated == 0 and not has_meta_changes:
         print("\n[GIT] Already 100% up to date — nothing to push!")
         return
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -846,7 +1139,7 @@ def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
         msg += f" [{tag_info}]"
     cmds = [
         ["git", "config", "http.postBuffer", "524288000"],
-        ["git", "add", ".nojekyll", "s/"],
+        ["git", "add"] + add_paths,
         ["git", "commit", "-q", "-m", msg],
         ["git", "fetch", "origin", "main", "--depth=10"],
         ["git", "rebase", "origin/main"],
@@ -885,6 +1178,8 @@ def main():
                     help="Max unique missing logos to fetch from OwnerPlugins/logos per run (default 1500)")
     ap.add_argument("--colors", type=int, default=DEFAULT_COLORS, help="Max palette colors (default 63)")
     ap.add_argument("--workers", type=int, default=0, help="CPU worker processes (0 = auto)")
+    ap.add_argument("--priority-only", action="store_true",
+                    help="Disable Smart Newest-Wins (mtime) conflict resolution and use static layer priority only")
     ap.add_argument("--git-push", action="store_true", help="Automatically git add/commit/push changes to origin main")
     args = ap.parse_args()
 
@@ -908,6 +1203,11 @@ def main():
     key_to_sha  = {}
     unique_pngs = {}
     key_source  = {}
+    key_meta    = {}
+    newest_wins_stats = {
+        "blocked_older_higher_prio": 0,
+        "overrode_older_higher_prio": 0,
+    }
     layer_raw   = {
         "tar1971": 0,
         "dreamboxone": 0,
@@ -920,34 +1220,53 @@ def main():
 
     # Layer 1: tar1971/picon-nilesat (MENA / Nilesat 7W)
     if not args.skip_nilesat:
-        layer_raw["tar1971"] = collect_tar1971_nilesat(key_to_sha, unique_pngs, key_source=key_source)
+        layer_raw["tar1971"] = collect_tar1971_nilesat(
+            key_to_sha, unique_pngs, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+        )
 
     # Layer 2: dreamboxone/online-picons (40 orbital satellites .tar.gz)
     if not args.skip_dreambox:
-        layer_raw["dreamboxone"] = collect_dreamboxone(key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source)
+        layer_raw["dreamboxone"] = collect_dreamboxone(
+            key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+        )
 
     # Layer 3: jungla-team/Picon-enigma2-Movistar (Astra 19.2E Movistar+ transparent)
     if not args.skip_movistar:
-        layer_raw["jungla-team"] = collect_jungla_movistar(key_to_sha, unique_pngs, key_source=key_source)
+        layer_raw["jungla-team"] = collect_jungla_movistar(
+            key_to_sha, unique_pngs, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+        )
 
     # Layer 4: ChocholousekPicons (picon.cz 46+ orbital satellites 220x132 transparent)
     if not args.skip_chocho:
-        layer_raw["chocholousek"] = collect_chocholousek(key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source)
+        layer_raw["chocholousek"] = collect_chocholousek(
+            key_to_sha, unique_pngs, sat_filter=sat_filter, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+        )
 
     # Layer 5: Official picons/picons latest GitHub release (freshest global upstream)
     tag_info = None
     if not args.skip_picons:
-        layer_raw["picons/picons"], tag_info = collect_picons_github(key_to_sha, unique_pngs, key_source=key_source)
+        layer_raw["picons/picons"], tag_info = collect_picons_github(
+            key_to_sha, unique_pngs, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+        )
 
     # Layer 6: OwnerPlugins/logos smart gap-filler (strictly missing keys ONLY!)
     if not args.skip_owner:
         layer_raw["ownerplugins-gaps"] = collect_ownerplugins_gaps(
             key_to_sha, unique_pngs, existing_disk_keys,
             max_gaps=args.max_owner_gaps, sat_filter=sat_filter, key_source=key_source,
+            key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
         )
 
     # Layer 7: Personal custom_srp/ overrides (highest priority — ALWAYS wins!)
-    layer_raw["custom_srp"] = collect_custom_srp(args.custom_dir, key_to_sha, unique_pngs, key_source=key_source)
+    layer_raw["custom_srp"] = collect_custom_srp(
+        args.custom_dir, key_to_sha, unique_pngs, key_source=key_source,
+        key_meta=key_meta, priority_only=args.priority_only, newest_wins_stats=newest_wins_stats,
+    )
 
     # Keep only unique PNGs actually referenced by final merged keys
     referenced = set(key_to_sha.values())
@@ -977,12 +1296,14 @@ def main():
                     max_b = sz
 
     dt = time.time() - t0
+    nw_wins = newest_wins_stats["blocked_older_higher_prio"] + newest_wins_stats["overrode_older_higher_prio"]
     print("\n================ VEVA 4K HD s/ 7-LAYER AUTO-SYNC SUMMARY ================")
     print(f"  {'Source Layer':<22s} | {'Parsed Maps':>12s} | {'Final Wins':>12s}")
     print(f"  {'-'*22}-+-{'-'*12}-+-{'-'*12}")
     for name in ("tar1971", "dreamboxone", "jungla-team", "chocholousek", "picons/picons", "ownerplugins-gaps", "custom_srp"):
         print(f"  {name:<22s} | {layer_raw[name]:>12,d} | {win_counts[name]:>12,d}")
     print(f"  {'-'*52}")
+    print(f"  Newest-Wins wins   : {nw_wins:,} (newer lower-layer logos protected/promoted over older higher-layer)")
     print(f"  New icons added    : +{added:,}")
     print(f"  Existing updated   : {updated:,}")
     print(f"  Unchanged skipped  : {unchanged:,}")
