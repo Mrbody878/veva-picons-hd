@@ -1120,10 +1120,66 @@ def write_delta_vpi(s_dir: str, key_to_sha: dict, encoded_vpi: dict):
     return added, updated, unchanged
 
 
-def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
+def mirror_custom_srp_to_repo(custom_dir: str, repo_dir: str) -> int:
+    """Mirror local custom_srp/ PNGs into <repo_dir>/custom_srp/ so GitHub Actions preserves them."""
+    if not custom_dir or not os.path.isdir(custom_dir):
+        return 0
+    src_abs = os.path.abspath(custom_dir)
+    dst_abs = os.path.abspath(os.path.join(repo_dir, "custom_srp"))
+    if src_abs == dst_abs:
+        return 0
+    os.makedirs(dst_abs, exist_ok=True)
+    src_files = {}
+    for fn in sorted(os.listdir(src_abs)):
+        if parse_any_srp_key(fn):
+            fp = os.path.join(src_abs, fn)
+            if os.path.isfile(fp):
+                src_files[fn] = fp
+    changed = 0
+    for fn, src_fp in src_files.items():
+        dst_fp = os.path.join(dst_abs, fn)
+        need_copy = True
+        if os.path.isfile(dst_fp):
+            try:
+                with open(src_fp, "rb") as f1, open(dst_fp, "rb") as f2:
+                    if f1.read() == f2.read():
+                        need_copy = False
+            except OSError:
+                pass
+        if need_copy:
+            shutil.copy2(src_fp, dst_fp)
+            changed += 1
+    # Remove any PNG deleted from local custom_srp/ so cloud matches local exactly
+    for fn in os.listdir(dst_abs):
+        if parse_any_srp_key(fn) and fn not in src_files:
+            try:
+                os.remove(os.path.join(dst_abs, fn))
+                changed += 1
+            except OSError:
+                pass
+    if changed:
+        print(f"[SYNC] Mirrored custom_srp/ -> repo ({len(src_files)} PNGs tracked, {changed} changed).")
+    return changed
+
+
+def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str, custom_dir: str = ""):
+    if custom_dir:
+        mirror_custom_srp_to_repo(custom_dir, repo_dir)
+    # Keep repo copy of sync_hd_picons_auto.py in sync when running locally
+    local_script = os.path.abspath(__file__)
+    repo_script = os.path.abspath(os.path.join(repo_dir, "scripts", "sync_hd_picons_auto.py"))
+    if local_script != repo_script and os.path.isdir(os.path.dirname(repo_script)):
+        try:
+            with open(local_script, "rb") as f1:
+                src_b = f1.read()
+            dst_b = open(repo_script, "rb").read() if os.path.isfile(repo_script) else b""
+            if src_b != dst_b:
+                shutil.copy2(local_script, repo_script)
+        except OSError:
+            pass
     add_paths = [".nojekyll", "s/"]
     has_meta_changes = False
-    for extra_rel in ("scripts/sync_hd_picons_auto.py", ".github/workflows/auto_sync_picons.yml"):
+    for extra_rel in ("custom_srp", "scripts/sync_hd_picons_auto.py", ".github/workflows/auto_sync_picons.yml"):
         if os.path.exists(os.path.join(repo_dir, *extra_rel.split("/"))):
             add_paths.append(extra_rel)
             st = subprocess.run(["git", "status", "--porcelain", extra_rel],
@@ -1139,7 +1195,7 @@ def git_commit_and_push(repo_dir: str, added: int, updated: int, tag_info: str):
         msg += f" [{tag_info}]"
     cmds = [
         ["git", "config", "http.postBuffer", "524288000"],
-        ["git", "add"] + add_paths,
+        ["git", "add", "-A"] + add_paths,
         ["git", "commit", "-q", "-m", msg],
         ["git", "fetch", "origin", "main", "--depth=10"],
         ["git", "rebase", "origin/main"],
@@ -1312,7 +1368,7 @@ def main():
     print("=========================================================================")
 
     if args.git_push:
-        git_commit_and_push(out_dir, added, updated, tag_info or "")
+        git_commit_and_push(out_dir, added, updated, tag_info or "", custom_dir=args.custom_dir)
 
 
 if __name__ == "__main__":
